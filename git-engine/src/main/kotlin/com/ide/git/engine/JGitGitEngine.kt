@@ -159,7 +159,7 @@ class JGitGitEngine(
 
             try {
                 // Do not close this wrapper: it shares the managed Repository.
-                action(Git.wrap(currentRepository)).let(GitOperationResult::Success)
+                action(Git.wrap(currentRepository)).let { GitOperationResult.Success(it) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: GitOperationFailure) {
