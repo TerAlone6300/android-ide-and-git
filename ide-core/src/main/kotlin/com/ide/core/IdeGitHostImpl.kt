@@ -26,8 +26,8 @@ class IdeGitHostImpl(
     private val onConfirmOverwriteDirty: (suspend (filePath: String) -> Boolean)? = null
 ) : IdeGitHost {
 
-    private val _fileStatuses = MutableStateFlow>(emptyMap())
-    val fileStatuses: StateFlow> = _fileStatuses.asStateFlow()
+    private val _fileStatuses = MutableStateFlow<Map<String, GitFileStatus>>(emptyMap())
+    val fileStatuses: StateFlow<Map<String, GitFileStatus>> = _fileStatuses.asStateFlow()
 
     private val _activeDiff = MutableStateFlow<DiffRequest?>(null)
     val activeDiff: StateFlow<DiffRequest?> = _activeDiff.asStateFlow()
