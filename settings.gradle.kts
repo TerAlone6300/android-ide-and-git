@@ -19,3 +19,4 @@ rootProject.name = "AndroidIDEAndGit"
 include(":core-git-bridge")
 include(":git-engine")
 include(":ide-core")
+include(":app")
