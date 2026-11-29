@@ -27,6 +27,7 @@ android {
 
 dependencies {
     implementation(project(":git-engine"))
+    implementation("org.eclipse.jgit:org.eclipse.jgit:7.8.1.202611041320-r")
 
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-compose:1.11.0")
