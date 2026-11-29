@@ -10,12 +10,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +50,9 @@ fun ProjectManager(onOpenProject: (File) -> Unit) {
     var useExternal by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    var showFolderPicker by remember { mutableStateOf(false) }
+    var browseDirectory by remember { mutableStateOf(internalBase) }
+    var pickerError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(context) {
         val paths = context.getSharedPreferences(PROJECT_PREFS, Context.MODE_PRIVATE)
@@ -99,6 +104,81 @@ fun ProjectManager(onOpenProject: (File) -> Unit) {
                 onFailure = { error -> message = error.message ?: "Unable to open project" }
             )
         }
+    }
+
+    if (showFolderPicker) {
+        val roots = listOfNotNull(internalBase, externalBase).distinctBy { it.absolutePath }
+        val current = runCatching { browseDirectory.canonicalFile }.getOrDefault(browseDirectory)
+        val folders = runCatching {
+            current.listFiles()
+                .orEmpty()
+                .filter { it.isDirectory && it.name != ".git" }
+                .sortedBy { it.name.lowercase() }
+        }.getOrDefault(emptyList())
+
+        AlertDialog(
+            onDismissRequest = { showFolderPicker = false },
+            title = { Text("Choose project folder") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Choose a folder from app storage.", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        roots.forEachIndexed { index, root ->
+                            TextButton(onClick = {
+                                root.mkdirs()
+                                browseDirectory = root
+                                pickerError = null
+                            }) { Text(if (index == 0) "Internal" else "External") }
+                        }
+                    }
+                    Text(current.absolutePath, style = MaterialTheme.typography.bodySmall)
+                    Column(
+                        Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val root = roots.firstOrNull { candidate ->
+                            runCatching { current.canonicalPath.startsWith(candidate.canonicalPath) }
+                                .getOrDefault(false)
+                        }
+                        if (root != null && current.canonicalPath != root.canonicalPath) {
+                            TextButton(onClick = {
+                                current.parentFile?.let { parent ->
+                                    if (parent.canonicalPath == root.canonicalPath ||
+                                        parent.canonicalPath.startsWith(root.canonicalPath + File.separator)
+                                    ) browseDirectory = parent
+                                }
+                            }) { Text("..  Parent folder") }
+                        }
+                        if (folders.isEmpty()) Text("No subfolders.", modifier = Modifier.padding(8.dp))
+                        folders.forEach { folder ->
+                            Text(
+                                text = "📁  ${folder.name}",
+                                modifier = Modifier.fillMaxWidth().clickable {
+                                    browseDirectory = folder
+                                    pickerError = null
+                                }.padding(10.dp)
+                            )
+                        }
+                    }
+                    pickerError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val selected = runCatching { current.canonicalFile }.getOrNull()
+                    if (selected == null || !selected.isDirectory) {
+                        pickerError = "Select a valid folder."
+                    } else {
+                        existingPath = selected.absolutePath
+                        showFolderPicker = false
+                        pickerError = null
+                    }
+                }) { Text("Use this folder") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFolderPicker = false }) { Text("Cancel") }
+            }
+        )
     }
 
     MaterialTheme {
@@ -175,19 +255,29 @@ fun ProjectManager(onOpenProject: (File) -> Unit) {
                             onValueChange = { existingPath = it },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Folder path") },
-                            placeholder = { Text("/storage/emulated/0/... or app folder") },
+                            placeholder = { Text("Choose a folder or enter an app-accessible path") },
                             singleLine = true
                         )
-                        Button(
-                            enabled = !busy,
-                            onClick = {
-                                if (existingPath.isBlank()) {
-                                    message = "Enter an existing project folder path."
-                                } else {
-                                    launchProject(File(existingPath.trim()), initializeIfNeeded = true)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                enabled = !busy,
+                                onClick = {
+                                    browseDirectory = internalBase.apply { mkdirs() }
+                                    pickerError = null
+                                    showFolderPicker = true
                                 }
-                            }
-                        ) { Text("Use folder / initialize Git") }
+                            ) { Text("Browse folders") }
+                            Button(
+                                enabled = !busy,
+                                onClick = {
+                                    if (existingPath.isBlank()) {
+                                        message = "Choose or enter an existing project folder."
+                                    } else {
+                                        launchProject(File(existingPath.trim()), initializeIfNeeded = true)
+                                    }
+                                }
+                            ) { Text("Use folder / initialize Git") }
+                        }
                     }
                 }
 
