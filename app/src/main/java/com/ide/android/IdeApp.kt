@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.eclipse.jgit.api.Git
@@ -46,11 +47,13 @@ private enum class Screen(val title: String) {
 private data class GitFileEntry(val path: String, val state: String, val needsAttention: Boolean)
 
 @Composable
-private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
+fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
     val scope = rememberCoroutineScope()
     var screen by remember { mutableStateOf(Screen.Editor) }
     var selectedPath by remember { mutableStateOf("Main.kt") }
-    var content by remember { mutableStateOf("// Kotlin / Jetpack Compose\n\n@Composable\nfun Greeting() {\n    Text(\"Hello, Compose!\")\n}\n") }
+    val openFiles = remember { mutableStateListOf("Main.kt") }
+    val buffers = remember { mutableStateMapOf<String, String>() }
+    val savedBuffers = remember { mutableStateMapOf<String, String>() }
     var repositoryUrl by remember { mutableStateOf("") }
     var destination by remember { mutableStateOf("project") }
     var token by remember { mutableStateOf("") }
@@ -68,16 +71,88 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
     val directoryEntries = remember(refresh, currentDirectory) {
         runCatching {
             safeFile(workspace, currentDirectory.ifBlank { "." })
-                .listFiles()
-                .orEmpty()
+                .listFiles().orEmpty()
                 .filterNot { currentDirectory.isBlank() && it.name == ".git" }
                 .sortedWith(compareBy<File> { it.isFile }.thenBy { it.name.lowercase() })
         }.getOrDefault(emptyList())
     }
 
-    LaunchedEffect(selectedPath, refresh) {
-        val file = safeFile(workspace, selectedPath)
-        if (file.isFile) content = runCatching { file.readText() }.getOrDefault("")
+    LaunchedEffect(selectedPath, workspace) {
+        if (selectedPath !in buffers) {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = safeFile(workspace, selectedPath)
+                    if (file.isFile) file.readText() else ""
+                }.getOrDefault("")
+            }
+            buffers[selectedPath] = loaded
+            savedBuffers[selectedPath] = loaded
+        }
+    }
+
+    // Persist dirty editor buffers every 30 seconds while this project is open.
+    LaunchedEffect(workspace) {
+        while (true) {
+            delay(30_000)
+            val dirty = buffers.keys.filter { buffers[it] != savedBuffers[it] }
+            for (path in dirty) {
+                val text = buffers[path] ?: continue
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val file = safeFile(workspace, path)
+                        file.parentFile?.mkdirs()
+                        file.writeText(text)
+                    }
+                }
+                result.onSuccess {
+                    if (buffers[path] == text) savedBuffers[path] = text
+                    status = "Auto-saved $path"
+                    refresh++
+                }.onFailure { error -> status = "Auto-save failed: ${error.message}" }
+            }
+        }
+    }
+
+    fun saveFile(path: String = selectedPath) {
+        val text = buffers[path] ?: return
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = safeFile(workspace, path)
+                    file.parentFile?.mkdirs()
+                    file.writeText(text)
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    savedBuffers[path] = text
+                    status = "Saved ${File(path).name}"
+                    refresh++
+                },
+                onFailure = { status = "Save failed: ${it.message}" }
+            )
+        }
+    }
+
+    fun openFile(path: String) {
+        if (path !in openFiles) openFiles.add(path)
+        selectedPath = path
+        screen = Screen.Editor
+    }
+
+    fun closeFile(path: String) {
+        val text = buffers[path]
+        if (text != null && text != savedBuffers[path]) {
+            val file = runCatching { safeFile(workspace, path) }.getOrNull()
+            if (file != null) runCatching {
+                file.parentFile?.mkdirs()
+                file.writeText(text)
+            }.onSuccess { savedBuffers[path] = text }
+        }
+        openFiles.remove(path)
+        buffers.remove(path)
+        savedBuffers.remove(path)
+        if (selectedPath == path) selectedPath = openFiles.firstOrNull() ?: "Main.kt"
     }
 
     fun openGitStatus() {
@@ -125,10 +200,7 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
         Scaffold(
             topBar = {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Column {
                             Text("ANDROID IDE", color = MaterialTheme.colorScheme.primary)
                             Text("${workspace.name} · Kotlin / Compose")
@@ -137,18 +209,9 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                             Text("⋮", style = MaterialTheme.typography.headlineSmall)
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Status") },
-                                onClick = { menuExpanded = false; openGitStatus() }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Manage files") },
-                                onClick = { menuExpanded = false; screen = Screen.Files }
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Projects / Home") },
-                                onClick = { menuExpanded = false; onExitProject() }
-                            )
+                            DropdownMenuItem(text = { Text("Status") }, onClick = { menuExpanded = false; openGitStatus() })
+                            DropdownMenuItem(text = { Text("Manage files") }, onClick = { menuExpanded = false; screen = Screen.Files })
+                            DropdownMenuItem(text = { Text("Projects / Home") }, onClick = { menuExpanded = false; onExitProject() })
                         }
                     }
                     Text(status, style = MaterialTheme.typography.bodySmall)
@@ -173,39 +236,16 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
             ) {
                 when (screen) {
                     Screen.Editor -> {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = selectedPath,
-                                onValueChange = { selectedPath = it },
-                                modifier = Modifier.weight(1f),
-                                label = { Text("File path") },
-                                singleLine = true
-                            )
-                            Button(onClick = {
-                                runCatching {
-                                    val file = safeFile(workspace, selectedPath)
-                                    file.parentFile?.mkdirs()
-                                    file.writeText(content)
-                                    refresh++
-                                    status = "Saved ${file.name}"
-                                }.onFailure { status = it.message ?: "Save failed" }
-                            }) { Text("Save") }
-                        }
-                        Text("Kotlin / Compose source")
-                        Surface(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            color = Color(0xFF101318)
-                        ) {
-                            BasicTextField(
-                                value = content,
-                                onValueChange = { content = it },
-                                modifier = Modifier.fillMaxSize().padding(12.dp)
-                                    .verticalScroll(rememberScrollState()),
-                                textStyle = MaterialTheme.typography.bodyMedium.copy(
-                                    color = Color(0xFFE2E2E9), fontFamily = FontFamily.Monospace
-                                )
-                            )
-                        }
+                        CodeEditor(
+                            path = selectedPath,
+                            openFiles = openFiles.toList(),
+                            content = buffers[selectedPath].orEmpty(),
+                            isDirty = buffers[selectedPath] != savedBuffers[selectedPath],
+                            onSelectFile = { selectedPath = it },
+                            onCloseFile = ::closeFile,
+                            onContentChange = { buffers[selectedPath] = it },
+                            onSave = { saveFile() }
+                        )
                     }
                     Screen.Files -> {
                         Text("Material File Manager", style = MaterialTheme.typography.titleLarge)
@@ -227,10 +267,9 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                                     require(!file.exists()) { "That file already exists." }
                                     file.parentFile?.mkdirs()
                                     file.createNewFile()
-                                    selectedPath = path
                                     newFileName = ""
                                     refresh++
-                                    screen = Screen.Editor
+                                    openFile(path)
                                 }.onFailure { status = it.message ?: "Unable to create file" }
                             }) { Text("New") }
                         }
@@ -242,13 +281,9 @@ private fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                             directoryEntries.forEach { entry ->
                                 val relativePath = entry.toRelativeString(workspace).replace('\\', '/')
                                 Card(Modifier.fillMaxWidth().clickable {
-                                    if (entry.isDirectory) currentDirectory = relativePath
-                                    else { selectedPath = relativePath; screen = Screen.Editor }
+                                    if (entry.isDirectory) currentDirectory = relativePath else openFile(relativePath)
                                 }) {
-                                    Row(
-                                        Modifier.fillMaxWidth().padding(14.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
+                                    Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
                                         Text((if (entry.isDirectory) "📁  " else "📄  ") + entry.name, modifier = Modifier.weight(1f))
                                         if (entry.isFile) Text("${entry.length()} B", style = MaterialTheme.typography.bodySmall)
                                     }
