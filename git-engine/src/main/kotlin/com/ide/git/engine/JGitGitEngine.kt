@@ -84,7 +84,8 @@ class JGitGitEngine(
         val result = command.call()
         if (!result.isSuccessful) {
             val rebase = result.rebaseResult
-            val conflicts = rebase?.unmergedPaths.orEmpty()
+            // JGit RebaseResult exposes getConflicts() (Kotlin property: conflicts), not unmergedPaths
+            val conflicts = rebase?.conflicts.orEmpty()
             val detail = when {
                 conflicts.isNotEmpty() -> "Resolve conflicts in: ${conflicts.joinToString(", ")}. Then continue or abort the rebase."
                 rebase?.status?.name?.contains("CONFLICT", true) == true -> "Resolve the rebase conflicts, then continue or abort the rebase."
