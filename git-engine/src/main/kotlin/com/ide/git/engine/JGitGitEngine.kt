@@ -56,14 +56,14 @@ class JGitGitEngine(
 
     override suspend fun commit(message: String) = commitAll(message)
 
-    override suspend fun commitStaged(message: String): GitOperationResult<String> = validateMessage(message) {
-        commit().setMessage(message.trim()).call().name
+    override suspend fun commitStaged(message: String): GitOperationResult<String> = validateMessage(message) { git ->
+        git.commit().setMessage(message.trim()).call().name
     }
 
-    override suspend fun commitAll(message: String): GitOperationResult<String> = validateMessage(message) {
-        add().addFilepattern(".").call()
-        add().setUpdate(true).addFilepattern(".").call()
-        commit().setMessage(message.trim()).call().name
+    override suspend fun commitAll(message: String): GitOperationResult<String> = validateMessage(message) { git ->
+        git.add().addFilepattern(".").call()
+        git.add().setUpdate(true).addFilepattern(".").call()
+        git.commit().setMessage(message.trim()).call().name
     }
 
     override suspend fun pull(): GitOperationResult<Unit> = execute { git ->
@@ -84,13 +84,14 @@ class JGitGitEngine(
         val result = command.call()
         if (!result.isSuccessful) {
             val rebase = result.rebaseResult
-            val conflicts = rebase?.conflicts?.keys.orEmpty()
+            val conflicts = rebase?.unmergedPaths.orEmpty()
             val detail = when {
-                conflicts.isNotEmpty() -> "Resolve conflicts in: ${conflicts.joinToString()}. Then continue or abort the rebase."
+                conflicts.isNotEmpty() -> "Resolve conflicts in: ${conflicts.joinToString(", ")}. Then continue or abort the rebase."
                 rebase?.status?.name?.contains("CONFLICT", true) == true -> "Resolve the rebase conflicts, then continue or abort the rebase."
                 else -> "Remote changes could not be rebased (${rebase?.status ?: "unknown status"})."
             }
-            throw GitOperationFailure("Pull --rebase failed. $detail", if (conflicts.isNotEmpty() || rebase?.status?.name?.contains("CONFLICT", true) == true) "REBASE_CONFLICT" else "PULL_REBASE_FAILED")
+            val hasConflict = conflicts.isNotEmpty() || rebase?.status?.name?.contains("CONFLICT", true) == true
+            throw GitOperationFailure("Pull --rebase failed. $detail", if (hasConflict) "REBASE_CONFLICT" else "PULL_REBASE_FAILED")
         }
         Unit
     }
@@ -115,32 +116,30 @@ class JGitGitEngine(
         Unit
     }
 
-    override suspend fun checkout(branch: String): GitOperationResult<Unit> = validateName(branch) {
-        checkout().setName(branch.trim()).call(); Unit
+    override suspend fun checkout(branch: String): GitOperationResult<Unit> = validateName(branch) { git, trimmed ->
+        git.checkout().setName(trimmed).call()
     }
 
-    override suspend fun checkoutRemote(remoteBranch: String): GitOperationResult<Unit> = validateName(remoteBranch) {
-        val full = if (remoteBranch.startsWith("refs/remotes/")) remoteBranch else "refs/remotes/$remoteBranch"
-        val ref = repository?.findRef(full) ?: throw GitOperationFailure("Remote branch '$remoteBranch' not found. Fetch first.", "REMOTE_BRANCH_NOT_FOUND")
-        val localName = ref.name.removePrefix("refs/remotes/").substringAfter('/', ref.name.removePrefix("refs/remotes/"))
-        checkout().setCreateBranch(true).setName(localName).setStartPoint(ref.name)
+    override suspend fun checkoutRemote(remoteBranch: String): GitOperationResult<Unit> = validateName(remoteBranch) { git, trimmed ->
+        val full = if (trimmed.startsWith("refs/remotes/")) trimmed else "refs/remotes/$trimmed"
+        val ref = git.repository.findRef(full) ?: throw GitOperationFailure("Remote branch '$trimmed' not found. Fetch first.", "REMOTE_BRANCH_NOT_FOUND")
+        val remoteNameOnly = ref.name.removePrefix("refs/remotes/")
+        val localName = remoteNameOnly.substringAfter('/', remoteNameOnly)
+        git.checkout().setCreateBranch(true).setName(localName).setStartPoint(ref.name)
             .setUpstreamMode(org.eclipse.jgit.api.CreateBranchCommand.SetupUpstreamMode.TRACK).call()
-        Unit
     }
 
-    override suspend fun createBranch(name: String, checkout: Boolean): GitOperationResult<Unit> = validateName(name) {
-        val command = branchCreate().setName(name.trim())
-        if (checkout) command.setStartPoint(repository?.fullBranch ?: "HEAD")
+    override suspend fun createBranch(name: String, checkout: Boolean): GitOperationResult<Unit> = validateName(name) { git, trimmed ->
+        val command = git.branchCreate().setName(trimmed)
+        if (checkout) command.setStartPoint(git.repository.fullBranch ?: "HEAD")
         command.call()
-        if (checkout) checkout().setName(name.trim()).call()
-        Unit
+        if (checkout) git.checkout().setName(trimmed).call()
     }
 
-    override suspend fun deleteBranch(name: String, force: Boolean): GitOperationResult<Unit> = validateName(name) {
-        val current = repository?.branch
-        if (name.trim() == current) throw GitOperationFailure("Cannot delete the currently checked out branch", "DELETE_CURRENT_BRANCH")
-        branchDelete().setBranchNames(name.trim()).setForce(force).call()
-        Unit
+    override suspend fun deleteBranch(name: String, force: Boolean): GitOperationResult<Unit> = validateName(name) { git, trimmed ->
+        val current = git.repository.branch
+        if (trimmed == current) throw GitOperationFailure("Cannot delete the currently checked out branch", "DELETE_CURRENT_BRANCH")
+        git.branchDelete().setBranchNames(trimmed).setForce(force).call()
     }
 
     override suspend fun listBranches(): GitOperationResult<List<GitBranch>> = execute { git ->
@@ -166,18 +165,19 @@ class JGitGitEngine(
         else initialCredentialsProvider?.let(command::setCredentialsProvider)
     }
 
-    private suspend fun validateMessage(message: String, action: Git.() -> String): GitOperationResult<String> {
+    private suspend fun validateMessage(message: String, action: (Git) -> String): GitOperationResult<String> {
         if (message.isBlank()) return GitOperationResult.Failure("Commit message cannot be empty", code = "EMPTY_COMMIT_MESSAGE")
         return execute(action)
     }
 
-    private suspend fun validateName(name: String, action: Git.() -> Unit): GitOperationResult<Unit> {
+    private suspend fun validateName(name: String, action: (Git, String) -> Unit): GitOperationResult<Unit> {
         if (name.isBlank()) return GitOperationResult.Failure("Branch name cannot be empty", code = "EMPTY_BRANCH_NAME")
-        return execute {
+        return execute { git ->
             val trimmed = name.trim()
             if (trimmed.startsWith("-") || trimmed.contains("..") || trimmed.contains("//") || trimmed.any { it.isWhitespace() })
                 throw GitOperationFailure("Invalid branch name", "INVALID_BRANCH_NAME")
-            action(this)
+            action(git, trimmed)
+            Unit
         }
     }
 
