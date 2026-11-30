@@ -65,8 +65,11 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
     var currentDirectory by remember { mutableStateOf("") }
     var newFileName by remember { mutableStateOf("") }
     var menuExpanded by remember { mutableStateOf(false) }
+    var fileActionsPath by remember { mutableStateOf<String?>(null) }
     var gitEntries by remember { mutableStateOf<List<GitFileEntry>>(emptyList()) }
     var gitStatusError by remember { mutableStateOf<String?>(null) }
+    var untrackedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var changedPaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
     val directoryEntries = remember(refresh, currentDirectory) {
         runCatching {
@@ -75,6 +78,20 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                 .filterNot { currentDirectory.isBlank() && it.name == ".git" }
                 .sortedWith(compareBy<File> { it.isFile }.thenBy { it.name.lowercase() })
         }.getOrDefault(emptyList())
+    }
+
+    LaunchedEffect(refresh, workspace) {
+        val paths = withContext(Dispatchers.IO) {
+            runCatching {
+                Git.open(workspace).use { git ->
+                    val gitStatus = git.status().call()
+                    (gitStatus.untracked + gitStatus.modified + gitStatus.missing + gitStatus.conflicting +
+                        gitStatus.added + gitStatus.changed + gitStatus.removed).toSet() to gitStatus.untracked.toSet()
+                }
+            }.getOrDefault(emptySet<String>() to emptySet())
+        }
+        changedPaths = paths.first
+        untrackedPaths = paths.second
     }
 
     LaunchedEffect(selectedPath, workspace) {
@@ -90,7 +107,6 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
         }
     }
 
-    // Persist dirty editor buffers every 30 seconds while this project is open.
     LaunchedEffect(workspace) {
         while (true) {
             delay(30_000)
@@ -143,8 +159,8 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
     fun closeFile(path: String) {
         val text = buffers[path]
         if (text != null && text != savedBuffers[path]) {
-            val file = runCatching { safeFile(workspace, path) }.getOrNull()
-            if (file != null) runCatching {
+            runCatching {
+                val file = safeFile(workspace, path)
                 file.parentFile?.mkdirs()
                 file.writeText(text)
             }.onSuccess { savedBuffers[path] = text }
@@ -153,6 +169,29 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
         buffers.remove(path)
         savedBuffers.remove(path)
         if (selectedPath == path) selectedPath = openFiles.firstOrNull() ?: "Main.kt"
+    }
+
+    fun stageFile(path: String) {
+        scope.launch {
+            status = "Adding $path to Git index…"
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = safeFile(workspace, path)
+                    require(file.isFile) { "Select a file to add to track." }
+                    Git.open(workspace).use { git ->
+                        git.add().addFilepattern(path.replace('\\', '/')).call()
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    status = "Added $path to track (staged)"
+                    refresh++
+                    if (screen == Screen.Status) openGitStatus()
+                },
+                onFailure = { status = "Unable to add $path: ${it.message}" }
+            )
+        }
     }
 
     fun openGitStatus() {
@@ -210,6 +249,10 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                             DropdownMenuItem(text = { Text("Status") }, onClick = { menuExpanded = false; openGitStatus() })
+                            DropdownMenuItem(text = { Text("Git Actions · Add file to track") }, onClick = {
+                                menuExpanded = false
+                                stageFile(selectedPath)
+                            })
                             DropdownMenuItem(text = { Text("Manage files") }, onClick = { menuExpanded = false; screen = Screen.Files })
                             DropdownMenuItem(text = { Text("Projects / Home") }, onClick = { menuExpanded = false; onExitProject() })
                         }
@@ -235,18 +278,16 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 when (screen) {
-                    Screen.Editor -> {
-                        CodeEditor(
-                            path = selectedPath,
-                            openFiles = openFiles.toList(),
-                            content = buffers[selectedPath].orEmpty(),
-                            isDirty = buffers[selectedPath] != savedBuffers[selectedPath],
-                            onSelectFile = { selectedPath = it },
-                            onCloseFile = ::closeFile,
-                            onContentChange = { buffers[selectedPath] = it },
-                            onSave = { saveFile() }
-                        )
-                    }
+                    Screen.Editor -> CodeEditor(
+                        path = selectedPath,
+                        openFiles = openFiles.toList(),
+                        content = buffers[selectedPath].orEmpty(),
+                        isDirty = buffers[selectedPath] != savedBuffers[selectedPath],
+                        onSelectFile = { selectedPath = it },
+                        onCloseFile = ::closeFile,
+                        onContentChange = { buffers[selectedPath] = it },
+                        onSave = { saveFile() }
+                    )
                     Screen.Files -> {
                         Text("Material File Manager", style = MaterialTheme.typography.titleLarge)
                         Text("${workspace.name}/${currentDirectory.trimStart('/')}", style = MaterialTheme.typography.bodySmall)
@@ -280,12 +321,36 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                             if (directoryEntries.isEmpty()) Text("This folder is empty.", modifier = Modifier.padding(12.dp))
                             directoryEntries.forEach { entry ->
                                 val relativePath = entry.toRelativeString(workspace).replace('\\', '/')
+                                val fileUntracked = entry.isFile && relativePath in untrackedPaths
+                                val folderHasUntracked = entry.isDirectory && untrackedPaths.any { it.startsWith("$relativePath/") }
+                                val hasChanges = entry.isFile && relativePath in changedPaths
+                                val labelColor = when {
+                                    fileUntracked || hasChanges -> Color(0xFFFF6B6B)
+                                    folderHasUntracked -> Color(0xFFB97878)
+                                    else -> MaterialTheme.colorScheme.onSurface
+                                }
                                 Card(Modifier.fillMaxWidth().clickable {
                                     if (entry.isDirectory) currentDirectory = relativePath else openFile(relativePath)
                                 }) {
                                     Row(Modifier.fillMaxWidth().padding(14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text((if (entry.isDirectory) "📁  " else "📄  ") + entry.name, modifier = Modifier.weight(1f))
+                                        Text((if (entry.isDirectory) "📁  " else "📄  ") + entry.name,
+                                            modifier = Modifier.weight(1f), color = labelColor)
                                         if (entry.isFile) Text("${entry.length()} B", style = MaterialTheme.typography.bodySmall)
+                                        androidx.compose.material3.IconButton(onClick = { fileActionsPath = relativePath }) { Text("⋮") }
+                                        DropdownMenu(
+                                            expanded = fileActionsPath == relativePath,
+                                            onDismissRequest = { fileActionsPath = null }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("Git Actions") },
+                                                onClick = { fileActionsPath = null }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("Add file to track") },
+                                                enabled = entry.isFile,
+                                                onClick = { fileActionsPath = null; stageFile(relativePath) }
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -323,6 +388,7 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                                         val result = pullCommand.call()
                                         if (result.isSuccessful) "Pull hoàn tất" else "Pull không thể tích hợp thay đổi"
                                     }
+                                    refresh++
                                 }
                             }) { Text("Pull") }
                             Button(onClick = {
@@ -369,12 +435,12 @@ fun AndroidIdeApp(workspace: File, onExitProject: () -> Unit) {
                     }
                     Screen.Terminal -> {
                         Text("Terminal · safe commands only")
-                        Text("Không thực thi shell tùy ý. Hỗ trợ help, pwd, ls, cat và git status.", style = MaterialTheme.typography.bodySmall)
+                        Text("Không thực thi shell tùy ý. Hỗ trợ help, pwd, ls, cat, git status và git add <file>.", style = MaterialTheme.typography.bodySmall)
                         Surface(Modifier.weight(1f).fillMaxWidth(), color = Color(0xFF101318)) {
                             Text(terminalOutput, Modifier.padding(12.dp).verticalScroll(rememberScrollState()), fontFamily = FontFamily.Monospace)
                         }
                         OutlinedTextField(value = command, onValueChange = { command = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Command") }, singleLine = true)
-                        Button(onClick = { terminalOutput += "\n$ $command\n${runSafeCommand(workspace, command)}\n"; command = "" }) { Text("Run") }
+                        Button(onClick = { terminalOutput += "\n$ $command\n${runSafeCommand(workspace, command)}\n"; command = ""; refresh++ }) { Text("Run") }
                     }
                 }
             }
@@ -402,16 +468,26 @@ private fun runSafeCommand(workspace: File, rawCommand: String): String {
     val argument = parts.getOrElse(1) { "" }
     return when (parts.firstOrNull()?.lowercase()) {
         null, "" -> ""
-        "help" -> "Commands: help, pwd, ls [path], cat <file>, git status"
+        "help" -> "Commands: help, pwd, ls [path], cat <file>, git status, git add <file>"
         "pwd" -> workspace.absolutePath
         "ls" -> runCatching { safeFile(workspace, argument.ifBlank { "." }).list()?.sorted()?.joinToString("\n") ?: "(empty)" }.getOrElse { it.message ?: "ls lỗi" }
         "cat" -> runCatching { safeFile(workspace, argument).takeIf { it.isFile }?.readText() ?: "Không tìm thấy file." }.getOrElse { it.message ?: "cat lỗi" }
-        "git" -> if (argument == "status") runCatching {
-            Git.open(workspace).use { git ->
-                val result = git.status().call()
-                "Branch: ${git.repository.branch}\nModified: ${result.modified.size}\nUntracked: ${result.untracked.size}\nStaged: ${result.added.size + result.changed.size}"
-            }
-        }.getOrElse { "Workspace chưa phải Git repository." } else "Chỉ hỗ trợ git status."
+        "git" -> when {
+            argument == "status" -> runCatching {
+                Git.open(workspace).use { git ->
+                    val result = git.status().call()
+                    "Branch: ${git.repository.branch}\nModified: ${result.modified.size}\nUntracked: ${result.untracked.size}\nStaged: ${result.added.size + result.changed.size}"
+                }
+            }.getOrElse { "Workspace chưa phải Git repository." }
+            argument.startsWith("add ") -> runCatching {
+                val path = argument.removePrefix("add ").trim()
+                val file = safeFile(workspace, path)
+                require(file.isFile) { "Chỉ hỗ trợ add một file." }
+                Git.open(workspace).use { git -> git.add().addFilepattern(path.replace('\\', '/')).call() }
+                "Added $path to track (staged)."
+            }.getOrElse { "git add lỗi: ${it.message}" }
+            else -> "Chỉ hỗ trợ git status và git add <file>."
+        }
         else -> "Lệnh không được hỗ trợ. Gõ help."
     }
 }
